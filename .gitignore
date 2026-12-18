@@ -1,0 +1,6 @@
+openwrt/
+firmware/
+*.img.gz
+*.qcow2
+*.vmdk
+*.iso

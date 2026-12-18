@@ -1,0 +1,219 @@
+name: Build ImmortalWrt 25.12
+
+# 官方源码 + 官方 feeds，另加 iStoreOS 的第三方 feeds（istore / nas / nas_luci），
+# 固件内置 iStore 应用商店；除此之外不加其它第三方插件
+# （不含 passwall / helloworld / adguardhome / docker 等）
+# 源码：https://github.com/immortalwrt/immortalwrt ，分支 openwrt-25.12（对应 25.12.x 稳定版，内核 6.12）
+# 注意：25.12 的包管理器由 opkg 换成 apk，LuCI 软件管理是 luci-app-package-manager，装包用 `apk add`
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '构建目标'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - x86_64
+          - rockchip-r2s
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt.git
+  REPO_BRANCH: openwrt-25.12
+  TZ: Asia/Shanghai
+
+jobs:
+  # 先根据手动触发的 target 输入算出要编的目标矩阵：
+  # job 级 if 里不能用 matrix 上下文（GitHub 会报 Invalid workflow file），
+  # 所以目标过滤放到这里，build 作业直接用算好的矩阵。
+  # tag 推送时 inputs 为空，默认两个目标都编。
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Select targets
+        id: set-matrix
+        run: |
+          case "${{ github.event.inputs.target }}" in
+            x86_64)
+              MATRIX='{"include":[{"target":"x86_64","config":"x86_64.config","target_path":"x86/64"}]}'
+              ;;
+            rockchip-r2s)
+              MATRIX='{"include":[{"target":"rockchip-r2s","config":"rockchip-r2s.config","target_path":"rockchip/armv8"}]}'
+              ;;
+            *)
+              MATRIX='{"include":[{"target":"x86_64","config":"x86_64.config","target_path":"x86/64"},{"target":"rockchip-r2s","config":"rockchip-r2s.config","target_path":"rockchip/armv8"}]}'
+              ;;
+          esac
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: setup
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 不用 easimon/maximize-build-space：它在根分区上建 LVM loop 文件，
+      # 会把 / 从 87G 可用吃到只剩 100M（实测运行 #3），随后 apt/dpkg
+      # 往 /var/lib/apt、/usr、/tmp 写数据直接报 No space left on device。
+      # 本镜像 / 本来就有 87G 可用，足够编；只手动删根分区上的大件即可。
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h
+
+      - name: Init build environment
+        run: |
+          sudo timedatectl set-timezone "$TZ"
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache cmake cpio curl \
+            device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
+            git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            vim wget xmlto xxd zlib1g-dev
+          sudo apt-get autoremove --purge -y
+          sudo apt-get clean
+          df -h
+
+      - name: Clone ImmortalWrt source
+        run: |
+          git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+          cd openwrt
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      # 关 GRUB/内核串口控制台（Dell WY3040 在串口探测处挂死，见
+      # config/x86_64.config 注释）。25.12 无 CONFIG_GRUB_SERIAL 符号，
+      # CONFIG_TARGET_SERIAL 清空又会让 base-files.mk 直接 $(error)，
+      # 只能补丁 x86 镜像 Makefile：删串口 cmdline、serial 配置行与
+      # serial terminal，只留显示器 console。任一原文对不上就让构建
+      # 当场失败，绝不静默编出带串口、WY3040 起不来的镜像。
+      - name: Disable GRUB serial console (WY3040)
+        if: matrix.target == 'x86_64'
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path('openwrt/target/linux/x86/image/Makefile')
+          s = p.read_text()
+          repls = [
+              ('GRUB_CONSOLE_CMDLINE += console=$(GRUB_SERIAL),$(CONFIG_GRUB_BAUDRATE)n8$(if $(CONFIG_GRUB_FLOWCONTROL),r,)\n', ''),
+              ('GRUB_SERIAL_CONFIG := serial --unit=0 --speed=$(CONFIG_GRUB_BAUDRATE) --word=8 --parity=no --stop=1 --rtscts=$(if $(CONFIG_GRUB_FLOWCONTROL),on,off)\n', 'GRUB_SERIAL_CONFIG :=\n'),
+              ('GRUB_TERMINALS += serial\n', ''),
+          ]
+          for old, new in repls:
+              if s.count(old) != 1:
+                  sys.exit(f'patch anchor not found exactly once: {old!r}')
+              s = s.replace(old, new)
+          p.write_text(s)
+          print('GRUB serial console disabled')
+          PYEOF
+          grep -n 'GRUB_TERMINALS\|GRUB_SERIAL_CONFIG\|GRUB_CONSOLE_CMDLINE' openwrt/target/linux/x86/image/Makefile
+          ! grep -q 'console=$(GRUB_SERIAL)' openwrt/target/linux/x86/image/Makefile
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: ${{ runner.os }}-dl-25.12-${{ matrix.target }}-${{ hashFiles('config/*.config') }}
+          restore-keys: |
+            ${{ runner.os }}-dl-25.12-${{ matrix.target }}-
+
+      # iStoreOS 的第三方 feeds（与 iStoreOS 自身 feeds.conf.default 一致）：
+      # istore = iStore 应用商店，nas / nas_luci = NAS 相关包（quickstart、unishare 等）
+      - name: Update feeds (official + iStoreOS)
+        run: |
+          cd openwrt
+          echo 'src-git istore https://github.com/linkease/istore.git;main' >> feeds.conf.default
+          echo 'src-git nas https://github.com/linkease/nas-packages.git;master' >> feeds.conf.default
+          echo 'src-git nas_luci https://github.com/linkease/nas-packages-luci.git;main' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load custom config
+        run: |
+          cp "config/${{ matrix.config }}" openwrt/.config
+          cd openwrt
+          make defconfig
+          echo "=== diffconfig ==="
+          ./scripts/diffconfig.sh || true
+          grep -E '^CONFIG_TARGET_(x86|rockchip)' .config || true
+
+      - name: Download sources
+        run: |
+          cd openwrt
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile firmware
+        run: |
+          cd openwrt
+          echo "FILE_DATE=$(date +'%Y.%m.%d-%H%M')" >> "$GITHUB_ENV"
+          echo "CPU: $(nproc) cores"
+          df -h
+          make -j"$(nproc)" || make -j1 || make -j1 V=s
+          echo "BUILD_STATUS=success" >> "$GITHUB_ENV"
+          df -h
+
+      - name: Organize firmware files
+        run: |
+          cd openwrt
+          mkdir -p "$GITHUB_WORKSPACE/firmware/${{ matrix.target }}"
+          # 镜像 + 清单 + 校验文件（只留目标产物，不含 packages/ 全部 apk 包）
+          find "bin/targets/${{ matrix.target_path }}" -maxdepth 1 -type f \
+            \( -name '*.img.gz' -o -name '*.qcow2' -o -name '*.vmdk' \
+               -o -name '*.iso' -o -name '*.manifest' -o -name 'sha256sums' \
+               -o -name 'config.buildinfo' -o -name 'feeds.buildinfo' \
+               -o -name 'version.buildinfo' -o -name 'profiles.json' \) \
+            -exec cp {} "$GITHUB_WORKSPACE/firmware/${{ matrix.target }}/" \;
+          cp .config "$GITHUB_WORKSPACE/firmware/${{ matrix.target }}/config.seed"
+          echo "$SOURCE_COMMIT" > "$GITHUB_WORKSPACE/firmware/${{ matrix.target }}/source-commit.txt"
+          ls -lh "$GITHUB_WORKSPACE/firmware/${{ matrix.target }}/"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-${{ matrix.target }}-${{ env.FILE_DATE }}
+          path: firmware/${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: firmware
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: firmware/*
+          generate_release_notes: true
+          prerelease: false
